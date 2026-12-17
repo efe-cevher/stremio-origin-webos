@@ -16,6 +16,8 @@
 #include <math.h>
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
+#include <netinet/tcp.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #ifndef MSG_NOSIGNAL
@@ -120,76 +122,275 @@ static void send_playlist(Conn *c, unsigned id) {
    conversion only. The playlist is the file's keyframes grouped into segments; each segment is made when the TV asks
    for it, on that request's own thread, and written through as it is made. A request arriving while another runs
    stops it (the TV moved on), then takes its place. */
+/* ---- a file's sound converted for the TV: a local HLS stream ----
+   One conversion at a time (the film playing). Its reading runs asynchronously in a continuous stream (falling back
+   to pipelined parallel range lanes when a single connection is slower than the film), feeding a 4 to 48 MiB ring; the
+   library itself is loaded on the first conversion only. Segments target 4 s and the next segment (N+1) is pre-muxed
+   in the background while the TV plays N. */
 #define RING (4 << 20)   /* the ring with little memory free (as before) */
-#define RING_BIG (32 << 20)
-/* #110: reading on, a request is about what the line brought in a second (2 to 8 MiB, at most half the ring): each one
-   waits for its first byte (a third of a second on a debrid server), so 2 MiB requests held a fast line to 15-28
-   Mbit/s and a 20 Mbit/s converted film was made only as fast as it played */
+#define RING_BIG (48 << 20)
 #define WANT_MIN (2 << 20)
 #define WANT_MAX (8 << 20)
 static int start(void);
 static double mono_s(void);
-/* reading on where one connection brings little (a far CDN: about 4 Mbit/s each, the window and the distance, while the
-   line has 14 and the film needs 12): the next stretch read as three pieces on three connections at once, put in the
-   ring in order; three at most */
 #define LANES 3
-#define LANE_BELOW (2 << 20) /* bytes a second one connection brings, below which reading on takes LANES at once */
-typedef struct { char url[4096]; NetRange *net; long long size; unsigned char *ring; long long start; int len; volatile int *stop; int contig, cap; double rate; NetRange *lane[LANES]; int lanesSaid; pthread_t warm[LANES]; int warmOn[LANES]; } Reader; /* warm: a lane's connection opened (TLS and all) as the conversion opens, before it is needed */ /* cap: the ring's size; rate: bytes a second the last reading-on request came at */
+#define LANE_BELOW (2 << 20) /* floor below which multi-lane engages; also triggers below 1.5x film bitrate */
+typedef struct {
+  char url[4096]; NetRange *net; long long size; unsigned char *ring; long long start; int len;
+  volatile int *stop; volatile int *dead; int contig, cap; double rate, filmBps;
+  NetRange *lane[LANES]; int lanesSaid;
+  pthread_mutex_t rmu; pthread_cond_t rdata, rspace;
+  long long readPos, stPos, stGot; double stT0, stLastT, stRate;
+  int streamReady, stOn, stStop, stEof, stErr, stNoRange, stHdrOk, stStatus, useMulti;
+  long long stCrStart, stTotal; pthread_t stThr;
+} Reader;
 static int ring_put(Reader *r, long long at, const unsigned char *b, int n) { /* appends at = start + len */
   for (int i = 0; i < n; ) { int o = (int)((at + i) % r->cap), k = n - i < r->cap - o ? n - i : r->cap - o; memcpy(r->ring + o, b + i, k); i += k; }
   r->len += n; if (r->len > r->cap) { r->start += r->len - r->cap; r->len = r->cap; } return n;
 }
 typedef struct { NetRange *net; const char *url; long long at; int want; unsigned char *b; long g; long long total; int e, st; } LaneJob;
 static void *lane_run(void *x) { LaneJob *j = x; j->e = net_range_get(j->net, j->url, j->at, j->want, &j->b, &j->g, &j->total, &j->st, 15000); return NULL; }
-/* the lanes' connections opened as the conversion opens (a one-core TV took 2 to 2.5 s for each one's TLS, on the first
-   stretch that needed it): one small read each, the connection kept */
-static void *lane_warm(void *x) { LaneJob *j = x; j->e = net_range_get(j->net, j->url, 0, 1, &j->b, &j->g, &j->total, &j->st, 15000); free(j->b); free(j); return NULL; }
-static void lanes_warm(Reader *r) { if (!strncmp(r->url, "http://127.0.0.1", 16)) return; /* (a torrent's local stream: nothing to warm) */
-  for (int k = 1; k < LANES; k++) { if (r->lane[k] || r->warmOn[k]) continue; r->lane[k] = net_range_new(); LaneJob *j = r->lane[k] ? calloc(1, sizeof *j) : NULL; if (!j) continue; j->net = r->lane[k]; j->url = r->url;
-    r->warmOn[k] = !pthread_create(&r->warm[k], NULL, lane_warm, j); if (!r->warmOn[k]) free(j); } }
-static void lanes_join(Reader *r) { for (int k = 1; k < LANES; k++) if (r->warmOn[k]) { pthread_join(r->warm[k], NULL); r->warmOn[k] = 0; } }
-/* the next stretch on LANES connections at once: 1 put in the ring (at least the first piece), 0 the first piece failed */
-static int lanes_read(Reader *r, long long at) {
-  lanes_join(r); /* (their connections: opened as the conversion opened) */
-  int per = (int)fmin(fmax(1 << 20, r->rate * 4), 4 << 20); if (per * LANES > r->cap / 2) per = r->cap / 2 / LANES; /* (each about four seconds of one connection, 1 to 4 MiB: a small piece is all round trip and the connection's slow start; 512 KiB pieces held three far connections to 6 Mbit/s where one long transfer made 14) */
-  LaneJob J[LANES]; pthread_t th[LANES]; int up[LANES] = { 0 }; memset(J, 0, sizeof J);
-  for (int k = 0; k < LANES; k++) { if (k && !r->lane[k]) r->lane[k] = net_range_new(); J[k].net = k ? r->lane[k] : r->net; J[k].url = r->url; J[k].at = at + (long long)k * per; J[k].want = per;
-    if (r->size > 0 && J[k].at >= r->size) { J[k].net = NULL; continue; } if (k && J[k].net) up[k] = !pthread_create(&th[k], NULL, lane_run, &J[k]); }
-  double t0 = mono_s(); lane_run(&J[0]); double dt = mono_s() - t0;
-  for (int k = 1; k < LANES; k++) if (up[k]) pthread_join(th[k], NULL); else if (J[k].net) lane_run(&J[k]); /* (no thread: in turn) */
-  if (J[0].g > 0 && dt > 0.05) r->rate = (double)J[0].g / dt; for (int k = 0; k < LANES; k++) if (J[k].total > 0) r->size = J[k].total;
-  int ok = 0; long long want = at;
-  for (int k = 0; k < LANES; k++) { if (J[k].g > 0 && J[k].at == want) { ring_put(r, want, J[k].b, (int)J[k].g); want += J[k].g; ok = 1; } else break; } /* (in order; a short piece ends it there) */
-  for (int k = 0; k < LANES; k++) free(J[k].b);
-  if (ok && !r->lanesSaid) { r->lanesSaid = 1; fprintf(stderr, "[dts] one connection brings %.1f Mbit/s: reading on %d at once\n", r->rate * 8 / 1e6, LANES); }
-  return ok; }
-static int rd_read(void *ud, long long pos, unsigned char *buf, int n) {
-  Reader *r = ud; if (r->size > 0 && pos >= r->size) return 0;
-  if (!(pos >= r->start && pos < r->start + r->len)) {
-    long long end = r->start + r->len, at = pos;
-    if (r->len && pos >= end && pos - end < (1 << 20)) at = end; else { r->start = pos; r->len = 0; } /* a short hop forward reads through */
-    int want = 512 << 10; /* a seek's first look: a small one */
-    if (r->contig > 2) { int top = WANT_MAX < r->cap / 2 ? WANT_MAX : r->cap / 2; double w = r->rate; want = w < WANT_MIN ? WANT_MIN : w > top ? top : (int)w; if (want < WANT_MIN) want = WANT_MIN; } /* reading on: about a second of what the line brings */
-    static int oneLane = -1; if (oneLane < 0) oneLane = getenv("SB_DTS_ONE_LANE") != NULL; /* (development: one connection, as before, to compare) */
-    if (!oneLane && r->contig > 2 && r->rate > 0 && r->rate < LANE_BELOW && !(r->stop && *r->stop) && lanes_read(r, at)) goto got; /* (a slow connection: several at once) */
-    for (int tries = 0;; tries++) {
-      if (r->stop && *r->stop) return -1;
-      unsigned char *b = NULL; long g = 0; long long total = -1; int st = 0;
-      double t0 = mono_s(); int e = net_range_get(r->net, r->url, at, want, &b, &g, &total, &st, 15000); double dt = mono_s() - t0;
-      if (g > 0 && r->contig > 2 && dt > 0.05) r->rate = (double)g / dt; /* (what this one came at: the next one's size) */
-      if (total > 0) r->size = total;
-      if (g > 0) { ring_put(r, at, b, (int)g); free(b); break; }
-      free(b);
-      if (e == NR_OK || (r->size > 0 && at >= r->size)) return 0;
-      if ((e != NR_NET && e != NR_TIMEOUT && e != NR_BUSY) || tries >= 3) { fprintf(stderr, "[dts] read at %lld failed (%d, HTTP %d)\n", at, e, st); return -1; }
-      SDL_Delay(500u << tries);
-    }
-  got:
-    r->contig = at == end ? r->contig + 1 : 0;
-    if (!(pos >= r->start && pos < r->start + r->len)) return -1;
+static int rd_is_dead(Reader *r) { return r->stStop || (r->dead && *r->dead); }
+static void rd_wake_time(struct timespec *ts, int ms) {
+  clock_gettime(CLOCK_REALTIME, ts); ts->tv_nsec += (long)ms * 1000000L;
+  while (ts->tv_nsec >= 1000000000L) { ts->tv_sec++; ts->tv_nsec -= 1000000000L; }
+}
+static void rd_trim_behind(Reader *r) { /* under rmu: free space behind readPos beyond keepBehind */
+  long long keep = r->cap / 8; if (keep > (2 << 20)) keep = 2 << 20;
+  long long floorPos = r->readPos - keep;
+  if (r->start < floorPos) {
+    long long drop = floorPos - r->start; if (drop > r->len) drop = r->len;
+    r->start += drop; r->len -= (int)drop;
   }
+}
+static void rd_on_hdr(const char *line, void *ud) {
+  Reader *r = ud; int code;
+  if (sscanf(line, "HTTP/%*s %d", &code) == 1) { r->stStatus = code; r->stCrStart = -1; r->stHdrOk = 0; return; }
+  if (r->stStatus >= 300 && r->stStatus < 400) return;
+  if (!strncasecmp(line, "content-range:", 14)) {
+    long long a = -1, b = -1, t = -1; char star[4];
+    if (sscanf(line + 14, " bytes %lld-%lld/%lld", &a, &b, &t) == 3) { r->stCrStart = a; if (t > 0) r->stTotal = t; }
+    else if (sscanf(line + 14, " bytes %lld-%lld/%1s", &a, &b, star) == 3) r->stCrStart = a;
+  } else if (!strncasecmp(line, "content-length:", 15) && r->stStatus == 200) {
+    long long cl = atoll(line + 15); if (cl > 0) r->stTotal = cl;
+  } else if (line[0] == '\r' || line[0] == '\n') {
+    if (r->stStatus == 200 && r->stPos > 0) { r->stNoRange = 1; return; }
+    if (r->stStatus == 206 && r->stCrStart >= 0 && r->stCrStart != r->stPos) { r->stNoRange = 1; return; }
+    if (r->stStatus == 200 || r->stStatus == 206) {
+      r->stHdrOk = 1;
+      if (r->stTotal > 0) { pthread_mutex_lock(&r->rmu); r->size = r->stTotal; pthread_mutex_unlock(&r->rmu); }
+    }
+  }
+}
+static int rd_on_body(const unsigned char *p, size_t n, void *ud) {
+  Reader *r = ud;
+  pthread_mutex_lock(&r->rmu);
+  if (rd_is_dead(r) || r->stNoRange) { pthread_mutex_unlock(&r->rmu); return 0; }
+  if (!p || !n) { pthread_mutex_unlock(&r->rmu); return 1; }
+  if (r->stStatus >= 300 && r->stStatus < 400) { pthread_mutex_unlock(&r->rmu); return 1; }
+  if (!r->stHdrOk) { pthread_mutex_unlock(&r->rmu); return 0; }
+  int blocked = 0;
+  while (n > 0) {
+    if (rd_is_dead(r)) { pthread_mutex_unlock(&r->rmu); return 0; }
+    rd_trim_behind(r);
+    int avail = r->cap - r->len;
+    if (avail <= 0) {
+      blocked = 1;
+      struct timespec ts; rd_wake_time(&ts, 100);
+      pthread_cond_timedwait(&r->rspace, &r->rmu, &ts);
+      continue;
+    }
+    int take = (int)(n < (size_t)avail ? n : (size_t)avail);
+    ring_put(r, r->start + r->len, p, take);
+    r->stPos += take; r->stGot += take; p += take; n -= (size_t)take;
+    pthread_cond_broadcast(&r->rdata);
+  }
+  double now = mono_s();
+  if (blocked || r->stT0 == 0) { r->stT0 = now; r->stLastT = now; r->stGot = 0; }
+  else if (now - r->stT0 >= 1.0 && now - r->stLastT >= 0.5) {
+    double dt = now - r->stT0;
+    double inst = (double)r->stGot / dt;
+    r->stRate = r->stRate > 0 ? (r->stRate * 0.6 + inst * 0.4) : inst;
+    r->rate = r->stRate;
+    r->stLastT = now;
+    static int oneLane = -1; if (oneLane < 0) oneLane = getenv("SB_DTS_ONE_LANE") != NULL;
+    double wantBps = fmax((double)LANE_BELOW, r->filmBps * 1.15);
+    if (!oneLane && strncmp(r->url, "http://127.0.0.1", 16) != 0 && dt >= 4.0 && r->stRate > 0 && r->stRate < wantBps) {
+      fprintf(stderr, "[dts] steady stream %.1f Mbit/s < %.1f Mbit/s over %.1fs: switching to %d lanes\n",
+              r->stRate * 8.0 / 1e6, wantBps * 8.0 / 1e6, dt, LANES);
+      r->useMulti = 1;
+      pthread_mutex_unlock(&r->rmu);
+      return 0;
+    }
+  }
+  pthread_mutex_unlock(&r->rmu);
+  return 1;
+}
+static void *rd_stream_thr(void *x) {
+  Reader *r = x;
+  char eff[4096]; int useEff = net_led_copy(r->url, eff, sizeof eff);
+  int tries = 0;
+  for (;;) {
+    pthread_mutex_lock(&r->rmu);
+    if (rd_is_dead(r) || (r->size > 0 && r->stPos >= r->size)) {
+      if (r->size > 0 && r->stPos >= r->size) r->stEof = 1;
+      pthread_cond_broadcast(&r->rdata); pthread_mutex_unlock(&r->rmu); break;
+    }
+    int multi = r->useMulti; long long at = r->stPos; double rateHint = r->stRate > 0 ? r->stRate : r->rate;
+    pthread_mutex_unlock(&r->rmu);
+    if (!multi) {
+      char hdr[96]; snprintf(hdr, sizeof hdr, "Range: bytes=%lld-\n", at);
+      r->stStatus = 0; r->stCrStart = -1; r->stTotal = -1; r->stHdrOk = 0; r->stNoRange = 0;
+      r->stT0 = 0; r->stLastT = 0; r->stGot = 0;
+      long long before = at;
+      int st = net_pipe_sync(useEff ? eff : r->url, hdr, 0, rd_on_hdr, rd_on_body, r, 30);
+      pthread_mutex_lock(&r->rmu);
+      if (rd_is_dead(r)) { pthread_cond_broadcast(&r->rdata); pthread_mutex_unlock(&r->rmu); break; }
+      if (r->useMulti) { pthread_mutex_unlock(&r->rmu); continue; }
+      if (r->stNoRange) { r->useMulti = 1; pthread_mutex_unlock(&r->rmu); continue; }
+      if (useEff && (st >= 400 || st == 0)) { useEff = 0; pthread_mutex_unlock(&r->rmu); continue; }
+      if (r->size > 0 && r->stPos >= r->size) { r->stEof = 1; pthread_cond_broadcast(&r->rdata); pthread_mutex_unlock(&r->rmu); break; }
+      if (r->stPos == before && st >= 200 && st < 300 && r->size <= 0) { r->stEof = 1; pthread_cond_broadcast(&r->rdata); pthread_mutex_unlock(&r->rmu); break; }
+      if (r->stPos > before) tries = 0; else tries++;
+      if (tries >= 4) { r->stErr = 1; pthread_cond_broadcast(&r->rdata); pthread_mutex_unlock(&r->rmu); break; }
+      pthread_mutex_unlock(&r->rmu);
+      SDL_Delay(250u << (tries > 0 ? tries - 1 : 0));
+      continue;
+    }
+    /* Pipelined multi-lane range mode */
+    int per = (int)fmin(fmax((double)(2 << 20), rateHint * 3.0), (double)(8 << 20));
+    if (per > r->cap / 4) per = r->cap / 4;
+    if (per < (512 << 10)) per = 512 << 10;
+    pthread_mutex_lock(&r->rmu);
+    while (!rd_is_dead(r)) {
+      rd_trim_behind(r);
+      if (r->cap - r->len >= per) break;
+      struct timespec ts; rd_wake_time(&ts, 100);
+      pthread_cond_timedwait(&r->rspace, &r->rmu, &ts);
+    }
+    if (rd_is_dead(r)) { pthread_cond_broadcast(&r->rdata); pthread_mutex_unlock(&r->rmu); break; }
+    int freeBytes = r->cap - r->len;
+    at = r->stPos;
+    long long fsz = r->size;
+    pthread_mutex_unlock(&r->rmu);
+    int nlanes = freeBytes / per; if (nlanes > LANES) nlanes = LANES; if (nlanes < 1) nlanes = 1;
+    LaneJob J[LANES]; pthread_t th[LANES]; int up[LANES] = { 0 }; memset(J, 0, sizeof J);
+    for (int k = 0; k < nlanes; k++) {
+      if (!r->lane[k]) r->lane[k] = net_range_new();
+      J[k].net = r->lane[k]; J[k].url = r->url; J[k].at = at + (long long)k * per; J[k].want = per;
+      if (fsz > 0 && J[k].at >= fsz) { J[k].net = NULL; continue; }
+      if (k && J[k].net) up[k] = !pthread_create(&th[k], NULL, lane_run, &J[k]);
+    }
+    double t0 = mono_s(); if (J[0].net) lane_run(&J[0]); double dt = mono_s() - t0;
+    for (int k = 1; k < nlanes; k++) if (up[k]) pthread_join(th[k], NULL); else if (J[k].net) lane_run(&J[k]);
+    pthread_mutex_lock(&r->rmu);
+    if (J[0].g > 0 && dt > 0.05) { r->stRate = (double)J[0].g / dt; r->rate = r->stRate; }
+    for (int k = 0; k < nlanes; k++) if (J[k].total > 0) r->size = J[k].total;
+    int any = 0; long long want = at;
+    for (int k = 0; k < nlanes; k++) {
+      if (J[k].g > 0 && J[k].at == want && !rd_is_dead(r)) {
+        rd_trim_behind(r);
+        int avail = r->cap - r->len;
+        int put = (int)(J[k].g < avail ? J[k].g : avail);
+        if (put > 0) { ring_put(r, want, J[k].b, put); want += put; r->stPos = want; any = 1; }
+        if (put < J[k].g) break;
+      } else break;
+    }
+    for (int k = 0; k < nlanes; k++) free(J[k].b);
+    if (any) {
+      tries = 0;
+      if (!r->lanesSaid) { r->lanesSaid = 1; fprintf(stderr, "[dts] one connection brings %.1f Mbit/s: reading on %d at once\n", r->rate * 8 / 1e6, LANES); }
+      if (r->size > 0 && r->stPos >= r->size) r->stEof = 1;
+      pthread_cond_broadcast(&r->rdata);
+    } else if (r->size > 0 && at >= r->size) {
+      r->stEof = 1; pthread_cond_broadcast(&r->rdata);
+    } else {
+      tries++;
+      if (tries >= 4) { r->stErr = 1; pthread_cond_broadcast(&r->rdata); pthread_mutex_unlock(&r->rmu); break; }
+      pthread_mutex_unlock(&r->rmu);
+      SDL_Delay(250u << (tries - 1));
+      continue;
+    }
+    pthread_mutex_unlock(&r->rmu);
+  }
+  return NULL;
+}
+static void rd_stream_stop(Reader *r) {
+  pthread_mutex_lock(&r->rmu);
+  int on = r->stOn;
+  if (on) { r->stStop = 1; pthread_cond_broadcast(&r->rspace); pthread_cond_broadcast(&r->rdata); }
+  pthread_mutex_unlock(&r->rmu);
+  if (on) { pthread_join(r->stThr, NULL); pthread_mutex_lock(&r->rmu); r->stOn = 0; r->stStop = 0; pthread_mutex_unlock(&r->rmu); }
+}
+static void rd_stream_start(Reader *r, long long at) {
+  pthread_mutex_lock(&r->rmu);
+  r->stPos = at; r->stStop = 0; r->stEof = 0; r->stErr = 0; r->stNoRange = 0;
+  r->stOn = !pthread_create(&r->stThr, NULL, rd_stream_thr, r);
+  pthread_mutex_unlock(&r->rmu);
+}
+static int rd_read(void *ud, long long pos, unsigned char *buf, int n) {
+  Reader *r = ud;
+  pthread_mutex_lock(&r->rmu);
+  if (r->size > 0 && pos >= r->size) { pthread_mutex_unlock(&r->rmu); return 0; }
+  r->readPos = pos;
+  if (pos >= r->start && pos < r->start + r->len) {
+    int k = (int)(r->start + r->len - pos); if (k > n) k = n;
+    for (int i = 0; i < k; ) { int o = (int)((pos + i) % r->cap), m = k - i < r->cap - o ? k - i : r->cap - o; memcpy(buf + i, r->ring + o, m); i += m; }
+    pthread_cond_signal(&r->rspace);
+    pthread_mutex_unlock(&r->rmu);
+    return k;
+  }
+  if (r->streamReady) {
+    long long end = r->start + r->len;
+    int nearAhead = r->stOn && pos >= end && pos - end < (2 << 20);
+    if (!nearAhead) {
+      pthread_mutex_unlock(&r->rmu);
+      rd_stream_stop(r);
+      pthread_mutex_lock(&r->rmu);
+      r->start = pos; r->len = 0;
+      pthread_mutex_unlock(&r->rmu);
+      rd_stream_start(r, pos);
+      pthread_mutex_lock(&r->rmu);
+    }
+    while (!(pos >= r->start && pos < r->start + r->len)) {
+      if ((r->stop && *r->stop) || (r->dead && *r->dead)) { pthread_mutex_unlock(&r->rmu); return -1; }
+      if (r->size > 0 && pos >= r->size) { pthread_mutex_unlock(&r->rmu); return 0; }
+      if (r->stErr) { pthread_mutex_unlock(&r->rmu); return -1; }
+      if (r->stEof && pos >= r->start + r->len) { pthread_mutex_unlock(&r->rmu); return 0; }
+      if (!r->stOn) { pthread_mutex_unlock(&r->rmu); return -1; }
+      struct timespec ts; rd_wake_time(&ts, 100);
+      pthread_cond_timedwait(&r->rdata, &r->rmu, &ts);
+    }
+    int k = (int)(r->start + r->len - pos); if (k > n) k = n;
+    for (int i = 0; i < k; ) { int o = (int)((pos + i) % r->cap), m = k - i < r->cap - o ? k - i : r->cap - o; memcpy(buf + i, r->ring + o, m); i += m; }
+    pthread_cond_signal(&r->rspace);
+    pthread_mutex_unlock(&r->rmu);
+    return k;
+  }
+  /* Open/probe phase before streamReady: direct small Range reads */
+  long long end = r->start + r->len, at = pos;
+  if (r->len && pos >= end && pos - end < (1 << 20)) at = end; else { r->start = pos; r->len = 0; }
+  int want = 512 << 10;
+  pthread_mutex_unlock(&r->rmu);
+  for (int tries = 0;; tries++) {
+    if ((r->stop && *r->stop) || (r->dead && *r->dead)) return -1;
+    unsigned char *b = NULL; long g = 0; long long total = -1; int st = 0;
+    int e = net_range_get(r->net, r->url, at, want, &b, &g, &total, &st, 15000);
+    if (total > 0) { pthread_mutex_lock(&r->rmu); r->size = total; pthread_mutex_unlock(&r->rmu); }
+    if (g > 0) {
+      pthread_mutex_lock(&r->rmu); ring_put(r, at, b, (int)g); pthread_mutex_unlock(&r->rmu);
+      free(b); break;
+    }
+    free(b);
+    if (e == NR_OK || (r->size > 0 && at >= r->size)) return 0;
+    if ((e != NR_NET && e != NR_TIMEOUT && e != NR_BUSY) || tries >= 3) { fprintf(stderr, "[dts] read at %lld failed (%d, HTTP %d)\n", at, e, st); return -1; }
+    SDL_Delay(500u << tries);
+  }
+  pthread_mutex_lock(&r->rmu);
+  if (!(pos >= r->start && pos < r->start + r->len)) { pthread_mutex_unlock(&r->rmu); return -1; }
   int k = (int)(r->start + r->len - pos); if (k > n) k = n;
   for (int i = 0; i < k; ) { int o = (int)((pos + i) % r->cap), m = k - i < r->cap - o ? k - i : r->cap - o; memcpy(buf + i, r->ring + o, m); i += m; }
+  pthread_mutex_unlock(&r->rmu);
   return k;
 }
 static const sbd_api *D; static int dTried;
@@ -224,26 +425,101 @@ static int rss_mb(void) {
   FILE *f = fopen("/proc/self/statm", "r"); long a = 0, b = 0; if (f) { if (fscanf(f, "%ld %ld", &a, &b) != 2) b = 0; fclose(f); } return (int)(b * (sysconf(_SC_PAGESIZE) / 1024) / 1024);
 #endif
 }
-typedef struct Conv { unsigned id; int ord, flags, state, refs, running; volatile int stop, dead; char err[160]; Reader rd; SbdSrc *src; sbd_info info; pthread_mutex_t runMu; double t0; } Conv;
+typedef struct Conv {
+  unsigned id; int ord, flags, state, refs, running; volatile int stop, dead; char err[160];
+  Reader rd; SbdSrc *src; sbd_info info; pthread_mutex_t runMu; double t0;
+  size_t cacheCap; pthread_mutex_t segMu; pthread_cond_t segCv;
+  int preWant, preSeg, preDone, preThreadOn; volatile int preStop;
+  unsigned char *preBuf; size_t preLen, preAlloc; pthread_t preThr;
+} Conv;
 static Conv *conv; static unsigned convN; /* the current one, under mu */
 static void conv_unref(Conv *c) { /* the last holder frees it (the run in progress, the opening thread, the current slot) */
   pthread_mutex_lock(&mu); int last = --c->refs == 0; pthread_mutex_unlock(&mu); if (!last) return;
-  if (c->src) D->close(c->src); lanes_join(&c->rd); net_range_free(c->rd.net); for (int k = 1; k < LANES; k++) net_range_free(c->rd.lane[k]); free(c->rd.ring); pthread_mutex_destroy(&c->runMu); free(c);
+  pthread_mutex_lock(&c->segMu); c->preStop = 1; c->preWant = -1; pthread_cond_broadcast(&c->segCv); pthread_mutex_unlock(&c->segMu);
+  if (c->preThreadOn) { pthread_join(c->preThr, NULL); c->preThreadOn = 0; }
+  rd_stream_stop(&c->rd);
+  if (c->src) D->close(c->src);
+  for (int k = 0; k < LANES; k++) net_range_free(c->rd.lane[k]);
+  net_range_free(c->rd.net);
+  free(c->rd.ring); free(c->preBuf);
+  pthread_cond_destroy(&c->rd.rdata); pthread_cond_destroy(&c->rd.rspace); pthread_mutex_destroy(&c->rd.rmu);
+  pthread_cond_destroy(&c->segCv); pthread_mutex_destroy(&c->segMu);
+  pthread_mutex_destroy(&c->runMu); free(c);
 }
 static Conv *conv_get(unsigned id) { pthread_mutex_lock(&mu); Conv *c = conv && conv->id == id ? conv : NULL; if (c) c->refs++; pthread_mutex_unlock(&mu); return c; }
+static int pre_write(void *ud, const unsigned char *p, int n) {
+  Conv *c = ud; if (n <= 0) return 0;
+  pthread_mutex_lock(&c->segMu);
+  if (c->dead || c->preStop || c->preLen + (size_t)n > c->cacheCap) { pthread_mutex_unlock(&c->segMu); return -1; }
+  if (c->preLen + (size_t)n > c->preAlloc) {
+    size_t nc = c->preAlloc ? c->preAlloc * 2 : (512u << 10);
+    while (nc < c->preLen + (size_t)n) nc *= 2;
+    if (nc > c->cacheCap) nc = c->cacheCap;
+    unsigned char *nb = realloc(c->preBuf, nc);
+    if (!nb) { pthread_mutex_unlock(&c->segMu); return -1; }
+    c->preBuf = nb; c->preAlloc = nc;
+  }
+  memcpy(c->preBuf + c->preLen, p, (size_t)n); c->preLen += (size_t)n;
+  pthread_cond_broadcast(&c->segCv);
+  pthread_mutex_unlock(&c->segMu);
+  return n;
+}
+static void *conv_pregen(void *a) {
+  Conv *c = a;
+  for (;;) {
+    pthread_mutex_lock(&c->segMu);
+    while (!c->dead && c->preWant < 0) pthread_cond_wait(&c->segCv, &c->segMu);
+    if (c->dead) { pthread_mutex_unlock(&c->segMu); break; }
+    int seg = c->preWant;
+    pthread_mutex_unlock(&c->segMu);
+    pthread_mutex_lock(&c->runMu);
+    pthread_mutex_lock(&c->segMu);
+    if (c->dead || c->preWant != seg) { pthread_mutex_unlock(&c->segMu); pthread_mutex_unlock(&c->runMu); continue; }
+    c->preSeg = seg; c->preLen = 0; c->preDone = 0; c->preStop = 0;
+    pthread_mutex_unlock(&c->segMu);
+    sbd_stats st; char err[160] = ""; c->rd.stop = &c->preStop;
+    int r = D->run(c->src, seg, 0, pre_write, c, &c->preStop, &st, err, sizeof err);
+    c->rd.stop = &c->dead;
+    if (r == 0) { pthread_mutex_lock(&mu); paceN++; paceLen += D->seg_dur(c->src, seg); paceWall += st.wall; paceRead += st.readWait; pthread_mutex_unlock(&mu); }
+    fprintf(stderr, "[dts] pregen segment %d: %.1f-%.1f s, %s, %.0f KB, cpu %.0f ms, wall %.0f ms (reading %.0f), %d MB\n",
+            seg, D->seg_start(c->src, seg), D->seg_start(c->src, seg) + D->seg_dur(c->src, seg),
+            r == 0 ? "done" : r == -2 ? "stopped" : err, st.bytes / 1024.0, st.cpu * 1000, st.wall * 1000, st.readWait * 1000, rss_mb());
+    pthread_mutex_lock(&c->segMu);
+    if (r == 0) { c->preDone = 1; }
+    else { c->preDone = -1; free(c->preBuf); c->preBuf = NULL; c->preLen = c->preAlloc = 0; c->preSeg = -1; }
+    if (c->preWant == seg) c->preWant = -1;
+    pthread_cond_broadcast(&c->segCv);
+    pthread_mutex_unlock(&c->segMu);
+    pthread_mutex_unlock(&c->runMu);
+  }
+  return NULL;
+}
 static void *conv_open(void *a) {
-  plat_thread_background(5); Conv *c = a; char err[160] = ""; SbdSrc *s = NULL;
-  c->rd.net = net_range_new(); c->rd.stop = &c->dead;
-  { int fr = plat_mem_free_mb(); c->rd.cap = fr >= 300 ? RING_BIG : fr >= 150 ? (16 << 20) : RING; /* (the TV's memory, before its player takes the film's: 32 MiB with plenty, 16 with some (three big pieces at once fit), 4 as before with little or when it can't say) */
+  Conv *c = a; char err[160] = ""; SbdSrc *s = NULL;
+  c->rd.net = net_range_new(); c->rd.stop = &c->dead; c->rd.dead = &c->dead;
+  int fr = plat_mem_free_mb();
+  { const char *rmb = getenv("SB_DTS_RING_MB"); int m = rmb ? atoi(rmb) : 0;
+    if (m >= 1 && m <= 128) c->rd.cap = m << 20;
+    else c->rd.cap = fr >= 450 ? RING_BIG : fr >= 280 ? (32 << 20) : fr >= 160 ? (16 << 20) : RING;
     c->rd.ring = malloc((size_t)c->rd.cap); if (!c->rd.ring && c->rd.cap > RING) { c->rd.cap = RING; c->rd.ring = malloc(RING); }
     fprintf(stderr, "[dts] reading through a ring of %d MiB (TV free %d MB)\n", c->rd.cap >> 20, fr); }
-  if (c->rd.ring && !getenv("SB_DTS_ONE_LANE")) lanes_warm(&c->rd); /* (the lanes' connections opened now, in case one connection proves slow) */
+  double segS = 4.0; { const char *se = getenv("SB_DTS_SEG_S"); if (se && *se) { double v = atof(se); if (v >= 1.0 && v <= 10.0) segS = v; } }
   if (!c->rd.net || !c->rd.ring) snprintf(err, sizeof err, "out of memory");
   else if (!dts_load()) snprintf(err, sizeof err, "no converter library");
-  else { unsigned char b1; if (rd_read(&c->rd, 0, &b1, 1) < 1) snprintf(err, sizeof err, "the file can't be read"); /* (its first bytes, and its size with them) */
-    else s = D->open(rd_read, &c->rd, c->rd.size, c->ord, c->flags, 2.0, &c->dead, err, sizeof err); }
+  else { unsigned char b1; if (rd_read(&c->rd, 0, &b1, 1) < 1) snprintf(err, sizeof err, "the file can't be read");
+    else s = D->open(rd_read, &c->rd, c->rd.size, c->ord, c->flags, segS, &c->dead, err, sizeof err); }
+  if (s) {
+    c->info = *D->info(s);
+    pthread_mutex_lock(&c->rd.rmu);
+    c->rd.streamReady = 1;
+    c->rd.filmBps = (c->info.dur > 0 && c->rd.size > 0) ? (double)c->rd.size / c->info.dur : 0;
+    pthread_mutex_unlock(&c->rd.rmu);
+    const char *ce = getenv("SB_DTS_CACHE");
+    if (!ce || strcmp(ce, "0")) c->cacheCap = fr >= 450 ? (96u << 20) : fr >= 280 ? (64u << 20) : fr >= 160 ? (32u << 20) : 0;
+    if (c->info.indexed && c->cacheCap > 0) c->preThreadOn = !pthread_create(&c->preThr, NULL, conv_pregen, c);
+  }
   pthread_mutex_lock(&mu);
-  if (s) { c->src = s; c->info = *D->info(s); c->state = 1; } else { c->state = -1; snprintf(c->err, sizeof c->err, "%s", err[0] ? err : "failed"); }
+  if (s) { c->src = s; c->state = 1; } else { c->state = -1; snprintf(c->err, sizeof c->err, "%s", err[0] ? err : "failed"); }
   pthread_mutex_unlock(&mu);
   if (s) fprintf(stderr, "[dts] path: converted, %s (%s %dx%d, %d %s), %d segments of %.0f s, opened in %.1f s, %d MB\n", c->info.path, c->info.vcodec, c->info.width, c->info.height,
                  c->info.inCh, c->info.acodec, c->info.nseg, c->info.dur, mono_s() - c->t0, rss_mb());
@@ -254,7 +530,11 @@ void hls_conv_start(const char *url, int audioOrd, int flags) {
   hls_conv_stop();
   pthread_mutex_lock(&mu); paceN = 0; paceLen = paceWall = paceRead = 0; pthread_mutex_unlock(&mu);
   Conv *c = calloc(1, sizeof *c); if (!c) return;
-  snprintf(c->rd.url, sizeof c->rd.url, "%s", url); c->rd.size = -1; c->running = -100; c->ord = audioOrd; c->flags = (flags & HC_NOINDEX ? SBD_NOINDEX : 0) | (flags & HC_DV81 ? SBD_DV81 : 0) | (flags & HC_COPYAUDIO ? SBD_COPYAUDIO : 0); c->refs = 2; c->t0 = mono_s(); pthread_mutex_init(&c->runMu, NULL);
+  snprintf(c->rd.url, sizeof c->rd.url, "%s", url); c->rd.size = -1; c->running = -100; c->ord = audioOrd; c->flags = (flags & HC_NOINDEX ? SBD_NOINDEX : 0) | (flags & HC_DV81 ? SBD_DV81 : 0) | (flags & HC_COPYAUDIO ? SBD_COPYAUDIO : 0); c->refs = 2; c->t0 = mono_s();
+  c->preWant = -1; c->preSeg = -1;
+  pthread_mutex_init(&c->runMu, NULL);
+  pthread_mutex_init(&c->segMu, NULL); pthread_cond_init(&c->segCv, NULL);
+  pthread_mutex_init(&c->rd.rmu, NULL); pthread_cond_init(&c->rd.rdata, NULL); pthread_cond_init(&c->rd.rspace, NULL);
   if (!start()) { c->state = -1; snprintf(c->err, sizeof c->err, "no local server"); }
   pthread_mutex_lock(&mu); c->id = ++convN; conv = c; pthread_mutex_unlock(&mu);
   if (c->state < 0) { conv_unref(c); return; }
@@ -269,12 +549,31 @@ int hls_conv_poll(char *url, size_t cap, char *why, size_t whyCap, HlsConvInfo *
   pthread_mutex_unlock(&mu); return st;
 }
 void hls_conv_stop(void) {
-  pthread_mutex_lock(&mu); Conv *c = conv; conv = NULL; if (c) { c->dead = 1; c->stop = 1; } pthread_mutex_unlock(&mu);
-  if (c) { fprintf(stderr, "[dts] conversion ended (%d MB)\n", rss_mb()); conv_unref(c); }
+  pthread_mutex_lock(&mu); Conv *c = conv; conv = NULL;
+  if (c) { c->dead = 1; c->stop = 1; }
+  pthread_mutex_unlock(&mu);
+  if (c) {
+    pthread_mutex_lock(&c->segMu); c->preStop = 1; c->preWant = -1; pthread_cond_broadcast(&c->segCv); pthread_mutex_unlock(&c->segMu);
+    pthread_mutex_lock(&c->rd.rmu); c->rd.stStop = 1; pthread_cond_broadcast(&c->rd.rspace); pthread_cond_broadcast(&c->rd.rdata); pthread_mutex_unlock(&c->rd.rmu);
+    fprintf(stderr, "[dts] conversion ended (%d MB)\n", rss_mb()); conv_unref(c);
+  }
 }
-static int fd_write(void *ud, const unsigned char *p, int n) { /* one HTTP chunk per write (the muxer's 32 KB) */
-  int fd = *(int *)ud; char h[16]; int hl = snprintf(h, sizeof h, "%x\r\n", n);
-  return send_all(fd, h, (size_t)hl) && send_all(fd, p, (size_t)n) && send_all(fd, "\r\n", 2) ? n : -1; }
+static int fd_write(void *ud, const unsigned char *p, int n) {
+  int fd = *(int *)ud; if (n <= 0) return 0;
+  char h[16]; int hl = snprintf(h, sizeof h, "%x\r\n", n);
+  struct iovec iov[3] = { { h, (size_t)hl }, { (void *)p, (size_t)n }, { (void *)"\r\n", 2 } };
+  int idx = 0;
+  while (idx < 3) {
+    struct msghdr msg; memset(&msg, 0, sizeof msg);
+    msg.msg_iov = iov + idx; msg.msg_iovlen = (size_t)(3 - idx);
+    ssize_t k = sendmsg(fd, &msg, MSG_NOSIGNAL);
+    if (k <= 0) return -1;
+    size_t rem = (size_t)k;
+    while (idx < 3 && rem >= iov[idx].iov_len) { rem -= iov[idx].iov_len; idx++; }
+    if (idx < 3 && rem > 0) { iov[idx].iov_base = (char *)iov[idx].iov_base + rem; iov[idx].iov_len -= rem; }
+  }
+  return n;
+}
 static void conv_serve(int fd, unsigned id, const char *path, int head) {
   Conv *c = conv_get(id); int seg = -1; double from = 0; const char *nm = strchr(path + 3, '/');
   if (!c || c->state <= 0 || !nm) { const char *b = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; send_all(fd, b, strlen(b)); if (c) conv_unref(c); return; }
@@ -290,13 +589,61 @@ static void conv_serve(int fd, unsigned id, const char *path, int head) {
   }
   if (sscanf(nm, "%d.ts", &seg) != 1) { seg = -1; const char *t = strstr(nm, "t="); from = t ? atof(t + 2) : 0; if (strncmp(nm, "all.ts", 6)) { conv_unref(c); return; } }
   if (seg >= c->info.nseg || (seg >= 0 && !c->info.indexed)) { const char *b = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; send_all(fd, b, strlen(b)); conv_unref(c); return; }
-  /* the length is not known before the segment is made: sent in chunks, the last one saying it is complete */
   const char *h = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
   if (head) { send_all(fd, h, strlen(h)); conv_unref(c); return; }
-  /* the segment after the one being made waits for it (players fetch the next one ahead) and then continues it; any
-     other stops the run in progress (a seek, or the same segment asked again) */
-  /* (the head goes out at once: a player opening the next segment while still reading this one waits for it, and this
-     one's run would wait for that player) */
+
+  if (seg >= 0) {
+    pthread_mutex_lock(&c->segMu);
+    if (c->preSeg == seg && c->preDone == 1 && c->preBuf) {
+      unsigned char *buf = c->preBuf; size_t len = c->preLen;
+      c->preBuf = NULL; c->preLen = c->preAlloc = 0; c->preSeg = -1; c->preDone = 0;
+      if (seg + 1 < c->info.nseg && c->cacheCap > 0 && !c->dead) { c->preStop = 0; c->preWant = seg + 1; pthread_cond_broadcast(&c->segCv); }
+      pthread_mutex_unlock(&c->segMu);
+      char ch[200]; int chl = snprintf(ch, sizeof ch, "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: %zu\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n", len);
+      if (send_all(fd, ch, (size_t)chl)) send_all(fd, buf, len);
+      free(buf); conv_unref(c); return;
+    }
+    if (c->preSeg == seg && c->preDone == 0) {
+      pthread_mutex_unlock(&c->segMu);
+      if (!send_all(fd, h, strlen(h))) {
+        pthread_mutex_lock(&c->segMu); if (c->preSeg == seg) c->preStop = 1; pthread_cond_broadcast(&c->segCv); pthread_mutex_unlock(&c->segMu);
+        conv_unref(c); return;
+      }
+      size_t sent = 0; int ok = 1; unsigned char *tmp = malloc(65536);
+      pthread_mutex_lock(&c->segMu);
+      while (!c->dead) {
+        if (c->preSeg != seg) { ok = 0; break; }
+        if (c->preLen > sent) {
+          size_t n = c->preLen - sent; if (n > 65536) n = 65536;
+          if (tmp) memcpy(tmp, c->preBuf + sent, n);
+          const unsigned char *src = tmp ? tmp : (c->preBuf + sent);
+          pthread_mutex_unlock(&c->segMu);
+          if (fd_write(&fd, src, (int)n) < 0) { ok = 0; pthread_mutex_lock(&c->segMu); if (c->preSeg == seg) c->preStop = 1; pthread_cond_broadcast(&c->segCv); break; }
+          sent += n; pthread_mutex_lock(&c->segMu); continue;
+        }
+        if (c->preDone != 0) { if (c->preDone < 0) ok = 0; break; }
+        pthread_cond_wait(&c->segCv, &c->segMu);
+      }
+      if (ok && c->preSeg == seg && c->preDone == 1) {
+        free(c->preBuf); c->preBuf = NULL; c->preLen = c->preAlloc = 0; c->preSeg = -1; c->preDone = 0;
+        if (seg + 1 < c->info.nseg && c->cacheCap > 0 && !c->dead) { c->preStop = 0; c->preWant = seg + 1; pthread_cond_broadcast(&c->segCv); }
+        pthread_mutex_unlock(&c->segMu);
+        send_all(fd, "0\r\n\r\n", 5);
+      } else {
+        pthread_mutex_unlock(&c->segMu);
+      }
+      free(tmp); conv_unref(c); return;
+    }
+    /* Cache miss: cancel any mismatched pre-generation before acquiring runMu */
+    c->preWant = -1;
+    if (c->preSeg >= 0 && c->preDone == 0) c->preStop = 1;
+    if (c->preDone != 0) { free(c->preBuf); c->preBuf = NULL; c->preLen = c->preAlloc = 0; c->preSeg = -1; c->preDone = 0; }
+    pthread_cond_broadcast(&c->segCv);
+    pthread_mutex_unlock(&c->segMu);
+  } else {
+    pthread_mutex_lock(&c->segMu); c->preWant = -1; if (c->preSeg >= 0 && c->preDone == 0) c->preStop = 1; pthread_cond_broadcast(&c->segCv); pthread_mutex_unlock(&c->segMu);
+  }
+
   if (!send_all(fd, h, strlen(h))) { conv_unref(c); return; }
   pthread_mutex_lock(&mu); int follows = seg >= 0 && c->running >= 0 && seg == c->running + 1; if (!follows) c->stop = 1; pthread_mutex_unlock(&mu);
   pthread_mutex_lock(&c->runMu); c->stop = c->dead;
@@ -306,7 +653,15 @@ static void conv_serve(int fd, unsigned id, const char *path, int head) {
     int r = D->run(c->src, seg, from, fd_write, &fd, &c->stop, &st, err, sizeof err);
     if (r == 0) send_all(fd, "0\r\n\r\n", 5); /* (a run cut short ends without it: the player sees it incomplete) */
     c->rd.stop = &c->dead;
-    if (seg >= 0 && r == 0) { pthread_mutex_lock(&mu); paceN++; paceLen += D->seg_dur(c->src, seg); paceWall += st.wall; paceRead += st.readWait; pthread_mutex_unlock(&mu); } /* (the pace: was the converter ahead of real time, and what held it) */
+    if (seg >= 0 && r == 0) {
+      pthread_mutex_lock(&mu); paceN++; paceLen += D->seg_dur(c->src, seg); paceWall += st.wall; paceRead += st.readWait; pthread_mutex_unlock(&mu);
+      if (seg + 1 < c->info.nseg && c->cacheCap > 0 && !c->dead) {
+        pthread_mutex_lock(&c->segMu);
+        if (c->preDone != 0) { free(c->preBuf); c->preBuf = NULL; c->preLen = c->preAlloc = 0; c->preSeg = -1; c->preDone = 0; }
+        c->preStop = 0; c->preWant = seg + 1; pthread_cond_broadcast(&c->segCv);
+        pthread_mutex_unlock(&c->segMu);
+      }
+    }
     if (seg < 0) fprintf(stderr, "[dts] stream from %.0f s: %s, %.1f MB, cpu %.1f s over %.0f s\n", from, r == 0 ? "to the end" : r == -2 ? "stopped" : err, st.bytes / 1048576.0, st.cpu, st.wall);
     else fprintf(stderr, "[dts] segment %d%s: %.1f-%.1f s, %s, %.0f KB, cpu %.0f ms, wall %.0f ms (reading %.0f), queue %.1f MB, %d MB\n", seg, st.fresh ? " (seek)" : "", D->seg_start(c->src, seg), D->seg_start(c->src, seg) + D->seg_dur(c->src, seg),
                  r == 0 ? "done" : r == -2 ? "stopped" : err, st.bytes / 1024.0, st.cpu * 1000, st.wall * 1000, st.readWait * 1000, st.peakQueue / 1048576.0, rss_mb());
@@ -317,7 +672,6 @@ static void conv_serve(int fd, unsigned id, const char *path, int head) {
 }
 
 static void *serve(void *a) {
-  plat_thread_background(5);
   int fd = (int)(intptr_t)a; char req[8192]; size_t got = 0;
   while (got < sizeof req - 1) { ssize_t k = recv(fd, req + got, sizeof req - 1 - got, 0); if (k <= 0) break; got += (size_t)k; req[got] = 0; if (strstr(req, "\r\n\r\n")) break; }
   req[got] = 0; char method[8] = "", path[8192] = ""; unsigned id = 0; /* (a playlist's address of ours carries a whole address) */
@@ -352,8 +706,9 @@ static void *serve(void *a) {
   close(fd); return NULL;
 }
 static void *accept_loop(void *a) {
-  (void)a; plat_thread_background(5);
+  (void)a;
   for (;;) { int fd = accept(lsock, NULL, NULL); if (fd < 0) continue;
+    { int one = 1, sb = 1 << 20; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sb, sizeof sb); }
 #ifdef SO_NOSIGPIPE
     int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
