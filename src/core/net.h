@@ -61,5 +61,6 @@ NetRange *net_range_new(void);
 int       net_range_get(NetRange *r, const char *url, long long start, long len, unsigned char **out, long *got, long long *total, int *httpStatus, int timeoutMs);
 void      net_range_free(NetRange *r);
 int       net_led_known(const char *url);
+int       net_led_copy(const char *url, char *out, size_t cap);
 int       net_range_multi(NetRange *h, const char *url, const long long *st, const long *ln, int n, unsigned char **parts, long *plen, int *httpStatus, int timeoutMs); /* several ranges in one request (multipart/byteranges); NR_NORANGE: not answered that way */ /* where this link leads is known (a connection already followed it) */
 #endif
