@@ -125,7 +125,7 @@ static void send_playlist(Conn *c, unsigned id) {
 /* ---- a file's sound converted for the TV: a local HLS stream ----
    One conversion at a time (the film playing). Its reading runs asynchronously in a continuous stream (falling back
    to pipelined parallel range lanes when a single connection is slower than the film), feeding a 4 to 48 MiB ring; the
-   library itself is loaded on the first conversion only. Segments target 4 s and the next segment (N+1) is pre-muxed
+   library itself is loaded on the first conversion only. Segments target 2 s and the next segment (N+1) is pre-muxed
    in the background while the TV plays N. */
 #define RING (4 << 20)   /* the ring with little memory free (as before) */
 #define RING_BIG (48 << 20)
@@ -281,22 +281,32 @@ static void *rd_stream_thr(void *x) {
       if (fsz > 0 && J[k].at >= fsz) { J[k].net = NULL; continue; }
       if (k && J[k].net) up[k] = !pthread_create(&th[k], NULL, lane_run, &J[k]);
     }
-    double t0 = mono_s(); if (J[0].net) lane_run(&J[0]); double dt = mono_s() - t0;
-    for (int k = 1; k < nlanes; k++) if (up[k]) pthread_join(th[k], NULL); else if (J[k].net) lane_run(&J[k]);
-    pthread_mutex_lock(&r->rmu);
-    if (J[0].g > 0 && dt > 0.05) { r->stRate = (double)J[0].g / dt; r->rate = r->stRate; }
-    for (int k = 0; k < nlanes; k++) if (J[k].total > 0) r->size = J[k].total;
-    int any = 0; long long want = at;
+    double t0 = mono_s();
+    int any = 0, stopped = 0; long long want = at;
     for (int k = 0; k < nlanes; k++) {
-      if (J[k].g > 0 && J[k].at == want && !rd_is_dead(r)) {
+      if (k == 0) {
+        if (J[0].net) lane_run(&J[0]);
+        double dt = mono_s() - t0;
+        pthread_mutex_lock(&r->rmu);
+        if (J[0].g > 0 && dt > 0.05) { r->stRate = (double)J[0].g / dt; r->rate = r->stRate; }
+      } else {
+        if (up[k]) pthread_join(th[k], NULL); else if (J[k].net && !stopped) lane_run(&J[k]);
+        pthread_mutex_lock(&r->rmu);
+      }
+      if (J[k].total > 0) r->size = J[k].total;
+      if (!stopped && J[k].g > 0 && J[k].at == want && !rd_is_dead(r)) {
         rd_trim_behind(r);
         int avail = r->cap - r->len;
         int put = (int)(J[k].g < avail ? J[k].g : avail);
         if (put > 0) { ring_put(r, want, J[k].b, put); want += put; r->stPos = want; any = 1; }
-        if (put < J[k].g) break;
-      } else break;
+        if (put < J[k].g) stopped = 1;
+        if (r->size > 0 && r->stPos >= r->size) r->stEof = 1;
+        pthread_cond_broadcast(&r->rdata);
+      } else stopped = 1;
+      pthread_mutex_unlock(&r->rmu);
+      free(J[k].b); J[k].b = NULL;
     }
-    for (int k = 0; k < nlanes; k++) free(J[k].b);
+    pthread_mutex_lock(&r->rmu);
     if (any) {
       tries = 0;
       if (!r->lanesSaid) { r->lanesSaid = 1; fprintf(stderr, "[dts] one connection brings %.1f Mbit/s: reading on %d at once\n", r->rate * 8 / 1e6, LANES); }
@@ -304,7 +314,7 @@ static void *rd_stream_thr(void *x) {
       pthread_cond_broadcast(&r->rdata);
     } else if (r->size > 0 && at >= r->size) {
       r->stEof = 1; pthread_cond_broadcast(&r->rdata);
-    } else {
+    } else if (!rd_is_dead(r)) {
       tries++;
       if (tries >= 4) { r->stErr = 1; pthread_cond_broadcast(&r->rdata); pthread_mutex_unlock(&r->rmu); break; }
       pthread_mutex_unlock(&r->rmu);
@@ -503,7 +513,7 @@ static void *conv_open(void *a) {
     else c->rd.cap = fr >= 450 ? RING_BIG : fr >= 280 ? (32 << 20) : fr >= 160 ? (16 << 20) : RING;
     c->rd.ring = malloc((size_t)c->rd.cap); if (!c->rd.ring && c->rd.cap > RING) { c->rd.cap = RING; c->rd.ring = malloc(RING); }
     fprintf(stderr, "[dts] reading through a ring of %d MiB (TV free %d MB)\n", c->rd.cap >> 20, fr); }
-  double segS = 4.0; { const char *se = getenv("SB_DTS_SEG_S"); if (se && *se) { double v = atof(se); if (v >= 1.0 && v <= 10.0) segS = v; } }
+  double segS = 2.0; { const char *se = getenv("SB_DTS_SEG_S"); if (se && *se) { double v = atof(se); if (v >= 1.0 && v <= 10.0) segS = v; } }
   if (!c->rd.net || !c->rd.ring) snprintf(err, sizeof err, "out of memory");
   else if (!dts_load()) snprintf(err, sizeof err, "no converter library");
   else { unsigned char b1; if (rd_read(&c->rd, 0, &b1, 1) < 1) snprintf(err, sizeof err, "the file can't be read");
