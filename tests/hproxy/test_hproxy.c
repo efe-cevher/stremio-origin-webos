@@ -495,6 +495,15 @@ static void test_hls_conv_and_pregen(void) {
   hls_conv_pace(&made, &len, &wall, &readw);
   CHECK(made == 7, "hls_conv_pace expected made==7, got %d", made);
 
+  /* Second fetch of 0.ts should hit the in-memory seg0 cache (byte-exact, without re-running converter) */
+  snprintf(u, sizeof u, "%s0.ts", base);
+  CHECK(http_get_local(u, NULL, 0, 0, &rs), "GET cached 0.ts failed");
+  CHECK(rs.status == 200 && rs.chunked == 1, "cached 0.ts expected chunked 200 (status=%d chunked=%d)", rs.status, rs.chunked);
+  check_seg_payload(&rs, 0);
+  http_resp_free(&rs);
+  hls_conv_pace(&made, &len, &wall, &readw);
+  CHECK(made == 7, "cached 0.ts should not re-run converter (made=%d)", made);
+
   hls_conv_stop();
   fprintf(stderr, "[test] /h/ async Reader + chunked streaming OK (pace made=%d)\n", made);
 }

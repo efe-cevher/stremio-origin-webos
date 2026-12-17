@@ -60,7 +60,7 @@ static volatile unsigned session;
 /* shared with the glib thread (under mu) */
 static struct {
   char mediaId[64]; VidState st; int live, loaded, ended, error, playing, pausedByUs, audioUnsup;
-  char err[160]; double pos, dur, bufEnd, fps; int w, h, rate; long bits; char hdr[24], scan[24];
+  char err[160]; double pos, dur, bufEnd, maxPos, fps; int w, h, rate; long bits; char hdr[24], scan[24];
   VidTrack aud[16]; int naud; VidTrack txt[24]; int ntxt; int curAud, curTxt;
   int bindWanted, died, diedBehind;
   long sei[12]; int vui[3], seiOk; /* an HDR10 film's mastering values and colour description, as the pipeline's videoInfo gave them (SEI_KEYS order) */
@@ -79,7 +79,7 @@ static int surfW = 1920, surfH = 1080;
 /* the main thread's own (seek debounce, recovery) */
 static int seekWait; static Uint32 seekWaitAt; /* a seek sent, its seekDone not yet seen */
 static double seekTarget = -1; static Uint32 seekAt; static int seekRefusedTries; static Uint32 seekRetryAt;
-static struct { int on; double at; int aud, txt, pause; } resume; /* pause: paused again once loaded (a film that died behind another app, paused: #69) */
+static struct { volatile int on; double at; int aud, txt, pause; volatile int muted; } resume; /* pause: paused again once loaded (a film that died behind another app, paused: #69) */
 extern int app_behind(void); /* core/away.c */
 
 static void log_payload(const char *what, const char *p) { if (!p) return; size_t n = strlen(p); while (n && (p[n - 1] == '\n' || p[n - 1] == ' ')) n--; size_t cap = strstr(p, "videoInfo") ? 3000 : 600; fprintf(stderr, "[video] %s %.*s\n", what, (int)(n > cap ? cap : n), p); } /* (the stream's own description whole: container, codecs, size, rate, HDR) */
@@ -279,7 +279,7 @@ static bool on_event(LSHandle *h, LSMessage *m, void *ctx) {
       if (all && any && sei[7] > 0) { memcpy(S.sei, sei, sizeof sei); double c = num_of(p, "\"colorPrimaries\":"), t = num_of(p, "\"transferCharacteristics\":"), mx = num_of(p, "\"matrixCoeffs\":");
         S.vui[0] = c > 0 ? (int)c : 9; S.vui[1] = t > 0 ? (int)t : 16; S.vui[2] = mx > 0 ? (int)mx : 9; S.seiOk = 1; } } } /* (all twelve given, a peak luminance among them: else the placeholders as before) */
   if (strstr(p, "loadCompleted")) { S.loaded = 1; if (acb) S.bindWanted = 1; }
-  if (strstr(p, "bufferRange")) { double e = num_of(p, "\"endTime\":"); if (e >= 0) S.bufEnd = e + (timed.on ? timed.off : 0); }
+  if (strstr(p, "bufferRange")) { double e = num_of(p, "\"endTime\":"); if (e >= 0) { double be = e + (timed.on ? timed.off : 0); S.bufEnd = be; if (!resume.on && (S.dur <= 0 || be <= S.dur + 60) && be > S.maxPos) S.maxPos = be; } }
   if (strstr(p, "bufferingStart") && rateGraceTo && (Sint32)(SDL_GetTicks() - rateGraceTo) < 0 && S.st == VID_PLAYING) rateSwallowed = 1;
   else if (strstr(p, "bufferingStart")) { if (S.st == VID_PLAYING || S.st == VID_LOADING) S.st = VID_BUFFERING; if (!hold) { S.pos = pos_now(); posAt = SDL_GetTicks() / 1000.0; hold_on(); } }
   if (strstr(p, "bufferingEnd") || strstr(p, "\"playing\"")) rateSwallowed = 0;
@@ -292,14 +292,14 @@ static bool on_event(LSHandle *h, LSMessage *m, void *ctx) {
     double code = num_of(p, "\"errorCode\":"); char txt[96]; str_in(p, NULL, "\"errorText\":\"", txt, sizeof txt);
     if (code == 200) S.audioUnsup = 1;                                        /* the picture goes on without this audio */
     else if (strstr(p, "is not running")) S.died = 1;                         /* the pipeline died: loaded again by video_pump */
-    else if (strstr(p, "seek Failure") || code == 108 || code == 107) { if (seekRefusedTries < 3) { seekRefusedTries++; seekRetryAt = SDL_GetTicks() + 800u * seekRefusedTries; } }
+    else if (strstr(p, "seek Failure") || code == 108 || code == 107) { seekWait = 0; if (seekRefusedTries < 3) { seekRefusedTries++; seekRetryAt = SDL_GetTicks() + 800u * seekRefusedTries; } }
     else if (code != 0) { size_t l = S.error ? strlen(S.err) : 0; if (l < sizeof S.err - 8) snprintf(S.err + l, sizeof S.err - l, "%s%.0f %s", l ? "; " : "", code, txt); S.error = 1; S.playing = 0; S.st = VID_ERROR; } /* every code of the failure ("202 Media Not Found; 100 Playing error; 203 ..."): the player reads the reason from them */
   }
   { double v = num_of(p, "\"currentTime\":"); int wait = seekWait && SDL_GetTicks() - seekWaitAt < 8000; /* (a seek on its way: the old place may still be reported) */
-    if (v >= 0 && seekTarget < 0 && !wait) { v /= 1000.0;
+    if (v >= 0 && seekTarget < 0 && !wait && !resume.on) { v /= 1000.0;
       if (hold && S.st != VID_BUFFERING && lastCT >= 0 && v - lastCT > 0.05 && v - lastCT < 2) hold = 0; /* the picture runs again (moving on as playback does, not a jump) */
       if (timed.on) v += timed.off;
-      lastCT = v; S.pos = v; posAt = SDL_GetTicks() / 1000.0; } }
+      lastCT = v; S.pos = v; posAt = SDL_GetTicks() / 1000.0; if (v > S.maxPos) S.maxPos = v; } }
   { double v = num_of(p, "\"duration\":"); if (timed.on) S.dur = timed.dur; else if (v > 0) S.dur = v / 1000.0; }
   pthread_mutex_unlock(&mu);
   return true;
@@ -317,7 +317,7 @@ static bool on_load(LSHandle *h, LSMessage *m, void *ctx) {
   char b[128];
   snprintf(b, sizeof b, "{\"connectionId\":\"%s\"}", mid); call("notifyForeground", b, NULL, NULL);
   snprintf(b, sizeof b, "{\"mediaId\":\"%s\"}", mid); call("subscribe", b, on_event, ctx);
-  if (startSilent) { snprintf(b, sizeof b, "{\"mediaId\":\"%s\",\"volume\":0}", mid); call("setVolume", b, NULL, NULL); } /* (held for its previews: silent from its first sound) */
+  if (startSilent || resume.muted) { snprintf(b, sizeof b, "{\"mediaId\":\"%s\",\"volume\":0}", mid); call("setVolume", b, NULL, NULL); } /* (held for its previews or a backward-seek reload: silent from its first sound) */
   snprintf(b, sizeof b, "{\"mediaId\":\"%s\"}", mid); call("play", b, NULL, NULL); /* the pipeline picks its default tracks itself (choosing before sourceInfo can stall it) */
   return true;
 }
@@ -398,7 +398,10 @@ static void stop_session(void) {
   seekTarget = -1; seekRefusedTries = 0; seekRetryAt = 0; seekWait = 0; hold = 0; lastCT = -1;
   if (mid[0]) { char b[128]; snprintf(b, sizeof b, "{\"mediaId\":\"%s\"}", mid); call("unload", b, NULL, NULL); }
 }
-void video_unload(void) { resume.on = 0; resume.pause = 0; S.diedBehind = 0; timed.on = 0; url[0] = 0; stop_session(); }
+void video_unload(void) { pthread_mutex_lock(&mu); resume.on = 0; resume.muted = 0; pthread_mutex_unlock(&mu); resume.pause = 0; S.diedBehind = 0; timed.on = 0; url[0] = 0; stop_session(); }
+static int is_conv_hls(const char *u) {
+  return !strncmp(u, "http://127.0.0.1:", 17) && strstr(u, "/h/") && strstr(u, "index.m3u8");
+}
 /* an HLS playlist's address: .m3u8 / .m3u at the end of its path, or .m3u8 anywhere in it (as the player tells HLS);
    our own converted streams (127.0.0.1 /h/) stay as they are */
 static int hls_address(const char *u) {
@@ -430,9 +433,9 @@ void video_set_live(int on) { liveSrc = on; }
 void video_live_rejoin(void) { resume.pause = 0;
   if (!url[0]) return; pthread_mutex_lock(&mu); int aud = S.curAud, txt = S.curTxt; S.pausedByUs = 0; pthread_mutex_unlock(&mu);
   fprintf(stderr, "[video] a live broadcast played again after a pause: joined where it is now\n"); resume.on = 1; resume.at = 0; resume.aud = aud; resume.txt = txt; start_load(); }
-void video_load(const char *u) { liveSrc = 0; resume.on = 0; resume.pause = 0; timed.on = 0; snprintf(url, sizeof url, "%s", u ? u : ""); start_load(); }
+void video_load(const char *u) { liveSrc = 0; pthread_mutex_lock(&mu); resume.on = 0; resume.muted = 0; pthread_mutex_unlock(&mu); resume.pause = 0; timed.on = 0; snprintf(url, sizeof url, "%s", u ? u : ""); start_load(); }
 void video_load_timed(const char *base, double durSec) { resume.pause = 0;
-  resume.on = 0; timed.on = 1; timed.off = 0; timed.dur = durSec; snprintf(timed.base, sizeof timed.base, "%s", base); snprintf(url, sizeof url, "%s?t=0", base); start_load();
+  pthread_mutex_lock(&mu); resume.on = 0; resume.muted = 0; pthread_mutex_unlock(&mu); timed.on = 1; timed.off = 0; timed.dur = durSec; snprintf(timed.base, sizeof timed.base, "%s", base); snprintf(url, sizeof url, "%s?t=0", base); start_load();
 }
 static void simple(const char *method) { char mid[64]; pthread_mutex_lock(&mu); snprintf(mid, sizeof mid, "%s", S.mediaId); pthread_mutex_unlock(&mu); if (!mid[0]) return; char b[160]; snprintf(b, sizeof b, "{\"mediaId\":\"%s\"}", mid); call(method, b, NULL, NULL); }
 void video_play(void) { resume.pause = 0; pthread_mutex_lock(&mu); S.pausedByUs = 0; if (S.st == VID_PAUSED) { S.st = VID_PLAYING; S.pos = pos_now(); posAt = SDL_GetTicks() / 1000.0; S.playing = 1; } pthread_mutex_unlock(&mu); simple("play"); if (rate != rateOn) send_rate(); } /* (a pause keeps the pipeline's speed: nothing sent again on resume) */
@@ -449,12 +452,45 @@ void video_pause(void) { pthread_mutex_lock(&mu); S.pos = pos_now(); posAt = SDL
 /* presses add up: the shown position moves at once, the pipeline gets one seek 350 ms after the last (four
    seeks in under a second were followed by a dead pipeline) */
 void video_seek(double sec) { if (sec < 0) sec = 0; pthread_mutex_lock(&mu); S.pos = sec; posAt = SDL_GetTicks() / 1000.0; hold_on(); pthread_mutex_unlock(&mu); seekTarget = sec; seekAt = SDL_GetTicks() + 350; }
+static void seek_direct(double sec) {
+  char mid[64];
+  pthread_mutex_lock(&mu);
+  snprintf(mid, sizeof mid, "%s", S.mediaId);
+  if (mid[0]) { seekWait = 1; seekWaitAt = SDL_GetTicks(); if (sec > S.maxPos) S.maxPos = sec; }
+  pthread_mutex_unlock(&mu);
+  if (!mid[0]) return;
+  char b[160]; snprintf(b, sizeof b, "{\"mediaId\":\"%s\",\"position\":%d}", mid, (int)(sec * 1000));
+  call("seek", b, NULL, NULL);
+}
 static void seek_now(double sec) {
   if (timed.on) { /* the stream starts again from there, with the tracks it had */
     pthread_mutex_lock(&mu); int aud = S.curAud, txt = S.curTxt; pthread_mutex_unlock(&mu);
     timed.off = sec; snprintf(url, sizeof url, "%s?t=%.3f", timed.base, sec); fprintf(stderr, "[video] the stream again from %.0f s\n", sec);
-    resume.on = 1; resume.at = 0; resume.aud = aud; resume.txt = txt; start_load(); return; }
-  seekWait = 1; seekWaitAt = SDL_GetTicks(); char mid[64]; pthread_mutex_lock(&mu); snprintf(mid, sizeof mid, "%s", S.mediaId); pthread_mutex_unlock(&mu); if (!mid[0]) return; char b[160]; snprintf(b, sizeof b, "{\"mediaId\":\"%s\",\"position\":%d}", mid, (int)(sec * 1000)); call("seek", b, NULL, NULL); }
+    pthread_mutex_lock(&mu); resume.on = 1; resume.muted = 0; pthread_mutex_unlock(&mu);
+    resume.at = 0; resume.aud = aud; resume.txt = txt; start_load(); return; }
+  /* webOS starfish-media-pipeline wraps its 33-bit TS timestamp state (+95446 s) and storms bufferingStart/End when
+     seeking backwards on our local /h/ VOD HLS playlist; reloading a fresh pipeline (with 0.ts cached in RAM) avoids it */
+  if (is_conv_hls(url)) {
+    pthread_mutex_lock(&mu);
+    double mp = S.maxPos, dur = S.dur, fps = S.fps;
+    int aud = S.curAud, txt = S.curTxt, pz = S.pausedByUs, wasLive = S.live, w = S.w, h = S.h;
+    char hdr[24]; snprintf(hdr, sizeof hdr, "%s", S.hdr);
+    pthread_mutex_unlock(&mu);
+    if (mp > 2.0 && sec < mp - 1.0) {
+      fprintf(stderr, "[video] backward seek on converted HLS (%.0f s < %.0f s): fresh pipeline\n", sec, mp);
+      pthread_mutex_lock(&mu); resume.on = 1; resume.muted = sec > 1 && !startSilent; pthread_mutex_unlock(&mu);
+      resume.at = sec; resume.aud = aud; resume.txt = txt; resume.pause = pz;
+      start_load();
+      pthread_mutex_lock(&mu);
+      S.pos = sec; S.dur = dur; S.live = wasLive; S.w = w; S.h = h; S.fps = fps; snprintf(S.hdr, sizeof S.hdr, "%s", hdr);
+      if (wasLive) S.st = VID_BUFFERING;
+      posAt = SDL_GetTicks() / 1000.0; hold_on();
+      pthread_mutex_unlock(&mu);
+      return;
+    }
+  }
+  seek_direct(sec);
+}
 /* the TV reports the time only now and then (on some sets every few seconds): between reports it runs on with the
    clock while playing, and stands where it was when paused (a paused frame asked again lands on the right second), while
    buffering and from a seek until the picture moves again (a set that reports rarely: let go after 10 s of play) */
@@ -478,7 +514,7 @@ double video_buffered_end(void) { pthread_mutex_lock(&mu); double b = S.bufEnd; 
 VidState video_state(void) { pthread_mutex_lock(&mu); VidState s = S.st; pthread_mutex_unlock(&mu); return s; }
 const char *video_error(void) { return S.err; }
 int video_live(void) { pthread_mutex_lock(&mu); int l = S.live; pthread_mutex_unlock(&mu); return l; }
-int video_settling(void) { return seekTarget >= 0 || (seekWait && SDL_GetTicks() - seekWaitAt < 8000); }
+int video_settling(void) { return seekTarget >= 0 || resume.on || (seekWait && SDL_GetTicks() - seekWaitAt < 8000); }
 int video_width(void) { return S.w; }
 int video_height(void) { return S.h; }
 double video_fps(void) { pthread_mutex_lock(&mu); double f = S.fps; pthread_mutex_unlock(&mu); return f; }
@@ -549,11 +585,18 @@ void video_pump(void) {
   if (died && url[0]) { fprintf(stderr, "[video] the pipeline died: loading the same source again at %.0f s\n", pos); resume.on = 1; resume.at = pos; resume.aud = aud; resume.txt = txt; resume.pause = diedPaused; start_load(); return; }
   if (txtPending != -2 && loaded && !resume.on) video_select_text(txtPending);
   if (resume.on && loaded) { /* tracks first, then the position: a track change restarts the decode */
-    resume.on = 0; if (resume.aud > 0) video_select_audio(resume.aud); if (resume.txt >= 0) video_select_text(resume.txt); if (resume.at > 1) { seek_now(resume.at); }
+    pthread_mutex_lock(&mu); resume.on = 0; pthread_mutex_unlock(&mu);
+    if (resume.aud > 0) video_select_audio(resume.aud);
+    if (resume.txt >= 0) video_select_text(resume.txt);
+    if (resume.at > 1) { seek_direct(resume.at); }
+    else if (resume.muted) { pthread_mutex_lock(&mu); resume.muted = 0; pthread_mutex_unlock(&mu); video_set_volume(100, 0); }
     if (resume.pause && !resume.on) { resume.pause = 0; video_pause(); } /* (it was paused for the other app: it stays paused; a converted stream's seek loads again first) */
   }
-  if (seekTarget >= 0 && SDL_TICKS_PASSED(SDL_GetTicks(), seekAt)) { double t = seekTarget; seekTarget = -1; seek_now(t); }
-  if (seekRetryAt && SDL_TICKS_PASSED(SDL_GetTicks(), seekRetryAt)) { seekRetryAt = 0; double t = video_time(); fprintf(stderr, "[video] seek refused: again (%d)\n", seekRefusedTries); seek_now(t); }
+  { pthread_mutex_lock(&mu); int sw = seekWait && SDL_GetTicks() - seekWaitAt < 8000; int ron = resume.on; int rmut = resume.muted; pthread_mutex_unlock(&mu);
+    if (rmut && !ron && !sw) { pthread_mutex_lock(&mu); resume.muted = 0; pthread_mutex_unlock(&mu); video_set_volume(100, 0); }
+    if (ron && !loaded && seekTarget >= 0 && SDL_TICKS_PASSED(SDL_GetTicks(), seekAt)) { resume.at = seekTarget; seekTarget = -1; seekRetryAt = 0; }
+    else if (seekTarget >= 0 && !sw && !ron && SDL_TICKS_PASSED(SDL_GetTicks(), seekAt)) { double t = seekTarget; seekTarget = -1; seekRetryAt = 0; seek_now(t); }
+    if (seekRetryAt && seekTarget < 0 && !ron && SDL_TICKS_PASSED(SDL_GetTicks(), seekRetryAt)) { seekRetryAt = 0; double t = video_time(); fprintf(stderr, "[video] seek refused: again (%d)\n", seekRefusedTries); seek_direct(t); } }
 }
 
 int video_edge_colors(uint32_t *out4) { (void)out4; return 0; } /* (the picture is on the TV's own plane: the app never sees it) */

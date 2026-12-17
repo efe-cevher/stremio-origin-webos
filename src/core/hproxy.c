@@ -447,7 +447,7 @@ static int rss_mb(void) {
   FILE *f = fopen("/proc/self/statm", "r"); long a = 0, b = 0; if (f) { if (fscanf(f, "%ld %ld", &a, &b) != 2) b = 0; fclose(f); } return (int)(b * (sysconf(_SC_PAGESIZE) / 1024) / 1024);
 #endif
 }
-typedef struct Conv { unsigned id; int ord, flags, state, refs, running; volatile int stop, dead; char err[160]; Reader rd; SbdSrc *src; sbd_info info; pthread_mutex_t runMu; double t0; } Conv;
+typedef struct Conv { unsigned id; int ord, flags, state, refs, running; volatile int stop, dead; char err[160]; Reader rd; SbdSrc *src; sbd_info info; pthread_mutex_t runMu; double t0; unsigned char *seg0; size_t seg0Len; int seg0Ready; } Conv;
 static Conv *conv; static unsigned convN; /* the current one, under mu */
 static void conv_unref(Conv *c) { /* the last holder frees it (the run in progress, the opening thread, the current slot) */
   pthread_mutex_lock(&mu); int last = --c->refs == 0; pthread_mutex_unlock(&mu); if (!last) return;
@@ -456,6 +456,7 @@ static void conv_unref(Conv *c) { /* the last holder frees it (the run in progre
   for (int k = 0; k < LANES; k++) net_range_free(c->rd.lane[k]);
   net_range_free(c->rd.net);
   free(c->rd.ring);
+  free(c->seg0);
   pthread_cond_destroy(&c->rd.rdata); pthread_cond_destroy(&c->rd.rspace); pthread_mutex_destroy(&c->rd.rmu);
   pthread_mutex_destroy(&c->runMu); free(c);
 }
@@ -532,6 +533,24 @@ static int fd_write(void *ud, const unsigned char *p, int n) { /* one HTTP chunk
   }
   return n;
 }
+#define SEG0_CAP (16u << 20)
+typedef struct { int fd; unsigned char *cap; size_t len, alloc; int tee, overflow; } FdSink;
+static int fd_write_tee(void *ud, const unsigned char *p, int n) {
+  FdSink *sk = ud;
+  int r = fd_write(&sk->fd, p, n);
+  if (r < 0 || !sk->tee || sk->overflow || n <= 0) return r;
+  if (sk->len + (size_t)n > SEG0_CAP) { free(sk->cap); sk->cap = NULL; sk->len = sk->alloc = 0; sk->overflow = 1; return r; }
+  if (sk->len + (size_t)n > sk->alloc) {
+    size_t na = sk->alloc ? sk->alloc * 2 : (256u << 10);
+    while (na < sk->len + (size_t)n) na *= 2;
+    if (na > SEG0_CAP) na = SEG0_CAP;
+    unsigned char *nb = realloc(sk->cap, na);
+    if (!nb) { free(sk->cap); sk->cap = NULL; sk->len = sk->alloc = 0; sk->overflow = 1; return r; }
+    sk->cap = nb; sk->alloc = na;
+  }
+  memcpy(sk->cap + sk->len, p, (size_t)n); sk->len += (size_t)n;
+  return r;
+}
 static void conv_serve(int fd, unsigned id, const char *path, int head) {
   Conv *c = conv_get(id); int seg = -1; double from = 0; const char *nm = strchr(path + 3, '/');
   if (!c || c->state <= 0 || !nm) { const char *b = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; send_all(fd, b, strlen(b)); if (c) conv_unref(c); return; }
@@ -550,6 +569,23 @@ static void conv_serve(int fd, unsigned id, const char *path, int head) {
   /* the length is not known before the segment is made: sent in chunks, the last one saying it is complete */
   const char *h = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
   if (head) { send_all(fd, h, strlen(h)); conv_unref(c); return; }
+  if (seg == 0) {
+    pthread_mutex_lock(&mu); int have0 = c->seg0Ready; const unsigned char *b0 = c->seg0; size_t n0 = c->seg0Len; pthread_mutex_unlock(&mu);
+    if (have0 && b0 && n0 > 0) {
+      double t0 = mono_s();
+      int ok = send_all(fd, h, strlen(h));
+      for (size_t off = 0; ok && off < n0; ) {
+        size_t chunk = n0 - off; if (chunk > (64u << 10)) chunk = 64u << 10;
+        if (fd_write(&fd, b0 + off, (int)chunk) < 0) ok = 0;
+        off += chunk;
+      }
+      if (ok) send_all(fd, "0\r\n\r\n", 5);
+      fprintf(stderr, "[dts] segment 0 (cached): %.1f-%.1f s, %s, %.0f KB, wall %.0f ms\n",
+              D->seg_start(c->src, 0), D->seg_start(c->src, 0) + D->seg_dur(c->src, 0),
+              ok ? "done" : "stopped", n0 / 1024.0, (mono_s() - t0) * 1000);
+      conv_unref(c); return;
+    }
+  }
   /* the segment after the one being made waits for it (players fetch the next one ahead) and then continues it; any
      other stops the run in progress (a seek, or the same segment asked again) */
   /* (the head goes out at once: a player opening the next segment while still reading this one waits for it, and this
@@ -557,12 +593,19 @@ static void conv_serve(int fd, unsigned id, const char *path, int head) {
   if (!send_all(fd, h, strlen(h))) { conv_unref(c); return; }
   pthread_mutex_lock(&mu); int follows = seg >= 0 && c->running >= 0 && seg == c->running + 1; if (!follows) c->stop = 1; pthread_mutex_unlock(&mu);
   pthread_mutex_lock(&c->runMu); c->stop = c->dead;
-  pthread_mutex_lock(&mu); c->running = seg; pthread_mutex_unlock(&mu);
+  pthread_mutex_lock(&mu); c->running = seg; int wantSeg0 = seg == 0 && !c->seg0Ready && c->rd.cap >= (16 << 20); pthread_mutex_unlock(&mu);
   {
     sbd_stats st; char err[160] = ""; c->rd.stop = &c->stop;
-    int r = D->run(c->src, seg, from, fd_write, &fd, &c->stop, &st, err, sizeof err);
+    FdSink sk = { fd, NULL, 0, 0, wantSeg0, 0 };
+    int r = D->run(c->src, seg, from, wantSeg0 ? fd_write_tee : fd_write, wantSeg0 ? (void *)&sk : (void *)&fd, &c->stop, &st, err, sizeof err);
     if (r == 0) send_all(fd, "0\r\n\r\n", 5); /* (a run cut short ends without it: the player sees it incomplete) */
     c->rd.stop = &c->dead;
+    if (wantSeg0 && r == 0 && !sk.overflow && sk.cap && sk.len > 0) {
+      pthread_mutex_lock(&mu);
+      if (!c->seg0Ready) { c->seg0 = sk.cap; c->seg0Len = sk.len; c->seg0Ready = 1; sk.cap = NULL; }
+      pthread_mutex_unlock(&mu);
+    }
+    free(sk.cap);
     if (seg >= 0 && r == 0) { pthread_mutex_lock(&mu); paceN++; paceLen += D->seg_dur(c->src, seg); paceWall += st.wall; paceRead += st.readWait; pthread_mutex_unlock(&mu); } /* (the pace: was the converter ahead of real time, and what held it) */
     if (seg < 0) fprintf(stderr, "[dts] stream from %.0f s: %s, %.1f MB, cpu %.1f s over %.0f s\n", from, r == 0 ? "to the end" : r == -2 ? "stopped" : err, st.bytes / 1048576.0, st.cpu, st.wall);
     else fprintf(stderr, "[dts] segment %d%s: %.1f-%.1f s, %s, %.0f KB, cpu %.0f ms, wall %.0f ms (reading %.0f), queue %.1f MB, %d MB\n", seg, st.fresh ? " (seek)" : "", D->seg_start(c->src, seg), D->seg_start(c->src, seg) + D->seg_dur(c->src, seg),
