@@ -1,5 +1,6 @@
 #include "core/hproxy.h"
 #include "core/net.h"
+#include "core/remux_prefetch.h"
 #include "core/sbdts.h"
 #include "platform/plat.h"
 #include "platform/mem.h"
@@ -134,7 +135,7 @@ static double mono_s(void);
    ring in order; three at most */
 #define LANES 3
 #define LANE_BELOW (2 << 20) /* bytes a second one connection brings, below which reading on takes LANES at once */
-typedef struct { char url[4096]; NetRange *net; long long size; unsigned char *ring; long long start; int len; volatile int *stop; int contig, cap; double rate; NetRange *lane[LANES]; int lanesSaid; pthread_t warm[LANES]; int warmOn[LANES]; } Reader; /* warm: a lane's connection opened (TLS and all) as the conversion opens, before it is needed */ /* cap: the ring's size; rate: bytes a second the last reading-on request came at */
+typedef struct { char url[4096]; NetRange *net; long long size; unsigned char *ring; long long start; int len; volatile int *stop; int contig, cap; double rate; NetRange *lane[LANES]; int lanesSaid; pthread_t warm[LANES]; int warmOn[LANES]; Prefetch ahead; } Reader; /* warm: a lane's connection opened (TLS and all) as the conversion opens, before it is needed */ /* cap: the ring's size; rate: bytes a second the last reading-on request came at */
 static int ring_put(Reader *r, long long at, const unsigned char *b, int n) { /* appends at = start + len */
   for (int i = 0; i < n; ) { int o = (int)((at + i) % r->cap), k = n - i < r->cap - o ? n - i : r->cap - o; memcpy(r->ring + o, b + i, k); i += k; }
   r->len += n; if (r->len > r->cap) { r->start += r->len - r->cap; r->len = r->cap; } return n;
@@ -164,7 +165,9 @@ static int lanes_read(Reader *r, long long at) {
   if (ok && !r->lanesSaid) { r->lanesSaid = 1; fprintf(stderr, "[dts] one connection brings %.1f Mbit/s: reading on %d at once\n", r->rate * 8 / 1e6, LANES); }
   return ok; }
 static int rd_read(void *ud, long long pos, unsigned char *buf, int n) {
-  Reader *r = ud; if (r->size > 0 && pos >= r->size) return 0;
+  Reader *r = ud; if (r->stop && *r->stop) return -1;
+  int ready = pf_read(&r->ahead, pos, buf, n); if (ready) return ready;
+  if (r->size > 0 && pos >= r->size) return 0;
   if (!(pos >= r->start && pos < r->start + r->len)) {
     long long end = r->start + r->len, at = pos;
     if (r->len && pos >= end && pos - end < (1 << 20)) at = end; else { r->start = pos; r->len = 0; } /* a short hop forward reads through */
@@ -228,7 +231,7 @@ typedef struct Conv { unsigned id; int ord, flags, state, refs, running; volatil
 static Conv *conv; static unsigned convN; /* the current one, under mu */
 static void conv_unref(Conv *c) { /* the last holder frees it (the run in progress, the opening thread, the current slot) */
   pthread_mutex_lock(&mu); int last = --c->refs == 0; pthread_mutex_unlock(&mu); if (!last) return;
-  if (c->src) D->close(c->src); lanes_join(&c->rd); net_range_free(c->rd.net); for (int k = 1; k < LANES; k++) net_range_free(c->rd.lane[k]); free(c->rd.ring); pthread_mutex_destroy(&c->runMu); free(c);
+  if (c->src) D->close(c->src); pf_close(&c->rd.ahead); lanes_join(&c->rd); net_range_free(c->rd.net); for (int k = 1; k < LANES; k++) net_range_free(c->rd.lane[k]); free(c->rd.ring); pthread_mutex_destroy(&c->runMu); free(c);
 }
 static Conv *conv_get(unsigned id) { pthread_mutex_lock(&mu); Conv *c = conv && conv->id == id ? conv : NULL; if (c) c->refs++; pthread_mutex_unlock(&mu); return c; }
 static void *conv_open(void *a) {
@@ -242,6 +245,8 @@ static void *conv_open(void *a) {
   else if (!dts_load()) snprintf(err, sizeof err, "no converter library");
   else { unsigned char b1; if (rd_read(&c->rd, 0, &b1, 1) < 1) snprintf(err, sizeof err, "the file can't be read"); /* (its first bytes, and its size with them) */
     else s = D->open(rd_read, &c->rd, c->rd.size, c->ord, c->flags, 2.0, &c->dead, err, sizeof err); }
+  if (s && c->rd.cap == RING_BIG && D->info(s)->indexed)
+    pf_open(&c->rd.ahead, c->rd.url, c->rd.size, D->info(s)->dur);
   pthread_mutex_lock(&mu);
   if (s) { c->src = s; c->info = *D->info(s); c->state = 1; } else { c->state = -1; snprintf(c->err, sizeof c->err, "%s", err[0] ? err : "failed"); }
   pthread_mutex_unlock(&mu);

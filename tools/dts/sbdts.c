@@ -49,7 +49,14 @@ extern ptrdiff_t sbdovi_to81(const uint8_t *src, size_t len, uint8_t *dst, size_
 typedef struct QE { AVPacket *p; double t; int seg, has; struct QE *next; } QE;   /* t: decode time (s); has: decode time known */
 typedef struct { QE *h, *t; size_t bytes; int n; } Q;
 
+#ifdef SBD_C1_121
+#include "core/remux_prefetch.h"
+extern int ranges_ready(void);
+#endif
 struct SbdSrc {
+#ifdef SBD_C1_121
+  Prefetch ahead;
+#endif
   sbd_read rd; void *ud; long long size, pos; volatile int *stop; double readWait; long long readCnt, budget; /* budget: reads allowed (0 = any) */
   AVFormatContext *ic; AVIOContext *io; int vi, ai; AVRational vtb, atb;
   AVBSFContext *bsf; AVCodecContext *dec, *enc; SwrContext *swr; int swrChecked; AVAudioFifo *fifo; AVFrame *fr, *ef, *cv; AVPacket *pk;
@@ -76,7 +83,11 @@ static void say(char *err, int n, const char *what, int code) {
 static int io_read(void *o, uint8_t *buf, int n) {
   SbdSrc *s = o; if (s->stop && *s->stop) return AVERROR_EXIT;
   if (s->budget && s->readCnt > s->budget) return AVERROR_EXIT;
-  double t0 = wall_now(); int r = s->rd(s->ud, s->pos, buf, n); s->readWait += wall_now() - t0;
+  double t0 = wall_now(); int r = 0;
+#ifdef SBD_C1_121
+  r = pf_read(&s->ahead, s->pos, buf, n);
+#endif
+  if (!r) r = s->rd(s->ud, s->pos, buf, n); s->readWait += wall_now() - t0;
   if (r > 0) { s->pos += r; s->readCnt += r; return r; }
   return r == 0 ? AVERROR_EOF : (s->stop && *s->stop) ? AVERROR_EXIT : AVERROR(EIO);
 }
@@ -300,6 +311,9 @@ static void src_free(SbdSrc *s) {
   av_bsf_free(&s->bsf); avcodec_free_context(&s->dec); avcodec_free_context(&s->enc); swr_free(&s->swr); if (s->fifo) av_audio_fifo_free(s->fifo);
   av_frame_free(&s->fr); av_frame_free(&s->ef); av_frame_free(&s->cv); av_packet_free(&s->pk); av_freep(&s->nal); av_freep(&s->wb);
   if (s->ic) avformat_close_input(&s->ic); if (s->io) { av_freep(&s->io->buffer); avio_context_free(&s->io); }
+#ifdef SBD_C1_121
+  pf_close(&s->ahead);
+#endif
   free(s->seg); free(s);
 }
 static int cmp_d(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
@@ -378,6 +392,10 @@ index:
   { char pic[40] = ""; if (s->dv81) snprintf(pic, sizeof pic, "Dolby Vision 7 as 8.1, "); else if (s->info.dvOut) snprintf(pic, sizeof pic, "Dolby Vision %d, ", s->info.dvOut);
     if (s->copyA) snprintf(s->info.path, sizeof s->info.path, "%s%s %d ch copied", pic, avcodec_get_name(A->codecpar->codec_id), s->info.outCh);
     else snprintf(s->info.path, sizeof s->info.path, "%s%s decoded, AC3 %s %d kb/s", pic, A->codecpar->codec_id == AV_CODEC_ID_DTS ? "DTS core" : "TrueHD 5.1", s->info.outCh >= 6 ? "5.1" : "2.0", s->info.outKbps); }
+#ifdef SBD_C1_121
+  /* In webOS 1.2.1 the read context begins with the source URL. */
+  if (indexed && ud && ranges_ready()) pf_open(&s->ahead, (const char *)ud, size, s->info.dur);
+#endif
   return s;
 fail:
   src_free(s); return NULL;
